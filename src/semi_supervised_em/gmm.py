@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import os
+from scipy.stats import multivariate_normal
 
 PLOT_COLORS = ['red', 'green', 'blue', 'orange']  # Colors for your plots
 K = 4           # Number of Gaussians in the mixture model
@@ -26,12 +27,24 @@ def main(is_semi_supervised, trial_num):
     # *** START CODE HERE ***
     # (1) Initialize mu and sigma by splitting the n_examples data points uniformly at random
     # into K groups, then calculating the sample mean and covariance for each group
+    n, d = x.shape
+    rand_indices = np.random.permutation(n)
+    x_random_indices = np.array_split(rand_indices, K)
+    mu = []
+    sigma = []
+
+    for j in range(K):
+        x_array = x[x_random_indices[j], :]
+        mu.append(np.mean(x_array, axis=0) )
+        sigma.append(np.cov(x_array, rowvar=False)) 
 
     # (2) Initialize phi to place equal probability on each Gaussian
     # phi should be a numpy array of shape (K,)
+    phi = np.ones(K) / K
 
     # (3) Initialize the w values to place equal probability on each Gaussian
     # w should be a numpy array of shape (m, K)
+    w = np.ones((n, K)) / K
     # *** END CODE HERE ***
 
     if is_semi_supervised:
@@ -74,19 +87,27 @@ def run_em(x, w, phi, mu, sigma):
     it = 0
     ll = prev_ll = None
     while it < max_iter and (prev_ll is None or np.abs(ll - prev_ll) >= eps):
-        pass  # Just a placeholder for the starter code
         # *** START CODE HERE
         # (1) E-step: Update your estimates in w
-
+        w = e_step(x, w, phi, mu, sigma)
         # (2) M-step: Update the model parameters phi, mu, and sigma
-
+        phi, mu, sigma = m_step(x, w, mu, sigma)
         # (3) Compute the log-likelihood of the data to check for convergence.
         # By log-likelihood, we mean `ll = sum_x[log(sum_z[p(x|z) * p(z)])]`.
         # We define convergence by the first iteration where abs(ll - prev_ll) < eps.
         # Hint: For debugging, recall part (a). We showed that ll should be monotonically increasing.
-       
+        ll_temp = 0
+        prev_ll = ll
+        n, d = x.shape
+        for i in range(n):
+            p = 0
+            for j in range(K):
+                p += phi[j] * multivariate_normal.pdf(x[i], mean=mu[j], cov=sigma[j])
+            ll_temp += np.log(p)
+        ll = ll_temp
+        it += 1
         # *** END CODE HERE ***
-
+    print(it)
     return w
 
 
@@ -119,18 +140,31 @@ def run_semi_supervised_em(x, x_tilde, z_tilde, w, phi, mu, sigma):
     it = 0
     ll = prev_ll = None
     while it < max_iter and (prev_ll is None or np.abs(ll - prev_ll) >= eps):
-        pass  # Just a placeholder for the starter code
         # *** START CODE HERE ***
         # (1) E-step: Update your estimates in w
-
+        w = e_step(x, w, phi, mu, sigma)
         # (2) M-step: Update the model parameters phi, mu, and sigma
-
+        phi, mu, sigma = m_step_ss(x, x_tilde, z_tilde, w, phi, mu, sigma, alpha)
         # (3) Compute the log-likelihood of the data to check for convergence.
         # Hint: Make sure to include alpha in your calculation of ll.
         # Hint: For debugging, recall part (a). We showed that ll should be monotonically increasing.
-        
+        ll_temp = 0
+        prev_ll = ll
+        n, d = x.shape
+        n_tilde, d_tilde = x_tilde.shape
+        for i in range(n):
+            p = 0
+            for j in range(K):
+                p += phi[j] * multivariate_normal.pdf(x[i], mean=mu[j], cov=sigma[j])
+            ll_temp += np.log(p)
+        for i in range(n_tilde):
+            j = int(z_tilde[i])
+            prob = phi[j] * multivariate_normal.pdf(x_tilde[i], mean=mu[j], cov=sigma[j])
+            ll_temp += alpha * np.log(prob)
+        ll = ll_temp
+        it += 1
         # *** END CODE HERE ***
-
+    print(it)
     return w
 
 
@@ -139,8 +173,14 @@ def run_semi_supervised_em(x, x_tilde, z_tilde, w, phi, mu, sigma):
 
 def e_step(x, w, phi, mu, sigma):
     """E-step for both unsupervised and semi-supervised EM."""
-    pass
+    n, d = x.shape
 
+    # for each training example...
+    for i in range(n):
+        # loop over each cluster/gaussian and calculate probability for it
+        for j in range(K):
+            w[i, j] = phi[j] * multivariate_normal.pdf(x[i], mean=mu[j], cov=sigma[j])
+        w[i, :] /= np.sum(w[i, :])
     return w
 
 
@@ -166,10 +206,39 @@ def m_step(x, w, mu, sigma):
 
 def m_step_ss(x, x_tilde, z_tilde, w, phi, mu, sigma, alpha):
     """M-step for semi-supervised EM."""
-    pass
+    n, d = x.shape
+    n_tilde, d_tilde = x_tilde.shape
+    w_j_sum = np.sum(w, axis=0)
 
+    indicators = np.zeros((n_tilde, K))
+    for i in range(n_tilde):
+        j = int(z_tilde[i])    
+        indicators[i, j] = 1
+
+    indicators_sum = np.zeros(K)
+    for j in range(K):
+        indicators_sum[j] = np.sum(indicators[:, j])
+
+    phi = (w_j_sum + alpha * indicators_sum) / (n + alpha * n_tilde)
+    mu_updated = []
+    for j in range(K):
+        mu_j = np.zeros(d)
+        for i in range(n):
+            mu_j += w[i, j] * x[i]
+        for i in range(n_tilde):
+            mu_j += alpha * indicators[i, j] * x_tilde[i]
+        mu_j /= (w_j_sum[j] + alpha * indicators_sum[j])
+        mu_updated.append(mu_j)
+    mu = mu_updated
+
+
+    sigma_new = np.zeros((K, d, d))
+    for j in range(K):
+        sigma_unlabeled = (w[:, j:j+1] * (x - mu[j])).T @ (x - mu[j])
+        sigma_labeled = (alpha * indicators[:, j:j+1] * (x_tilde - mu[j])).T @ (x_tilde - mu[j])
+        sigma_new[j] = (sigma_unlabeled + sigma_labeled) / (w_j_sum[j] + alpha * indicators_sum[j])
+    sigma = sigma_new
     return phi, mu, sigma
-
 # *** END CODE HERE ***
 
 
@@ -238,6 +307,6 @@ if __name__ == '__main__':
         # uncomment the following line.
         # You do not need to add any other lines in this code block.
 
-        # main(is_semi_supervised=True, trial_num=t)
+        main(is_semi_supervised=True, trial_num=t)
 
         # *** END CODE HERE ***
